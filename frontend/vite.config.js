@@ -8,4 +8,10 @@ export default defineConfig({
     apply: 'serve',
   },
   plugins: [react()],
+  server: {
+    // forward /api/* to the Express backend so fetch('/api/...') just works
+    proxy: {
+      '/api': 'http://localhost:3000',
+    },
+  },
 })
