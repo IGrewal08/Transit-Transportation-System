@@ -26,10 +26,23 @@ app.get('/api/health', async (req, res) => {
 app.use('/api/analytical', analyticalRouter);
 app.use('/api/scenario', scenarioRouter);
 
+// MySQL errors that mean "bad request", not "server broke"
+const CLIENT_ERRORS = {
+  ER_CHECK_CONSTRAINT_VIOLATED: 400, // a CHECK in schema.sql failed
+  ER_NO_REFERENCED_ROW_2: 400, // foreign key points at a row that doesn't exist
+  ER_ROW_IS_REFERENCED_2: 409, // row is still used somewhere else
+  ER_DUP_ENTRY: 409,
+};
+
 app.use((err, req, res, next) => {
-  console.log(err);
-  res.status(err.status || 500).json({
-    error: err.message || 'Internal server error',
+  // SIGNAL SQLSTATE '45000' from a business-logic trigger (BL-1 to BL-10)
+  const status =
+    err.status ||
+    (err.sqlState === '45000' ? 400 : CLIENT_ERRORS[err.code]) ||
+    500;
+  if (status === 500) console.error(err);
+  res.status(status).json({
+    error: err.sqlMessage || err.message || 'Internal server error',
     code: err.code || undefined,
   });
 });
