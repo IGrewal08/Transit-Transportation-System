@@ -1,251 +1,232 @@
-import pool from './db';
+// Input checks for the 7 scenarios. Each one cleans up the request and puts
+// what the route needs on req.scenarioData. Business rules themselves (BL-1 to
+// BL-10) are enforced by the triggers in db/schema.sql; a trigger rejection
+// comes back as a 400 from the error handler in server.js.
 
-function badRequest(res, message, details = null) {
-  return res
-    .status(400)
-    .json({ error: message, ...(details ? { details } : {}) });
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const DATETIME_RE = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?$/;
+const MODES = ['Rail', 'Ferry', 'Bus'];
+
+function badRequest(res, message) {
+  return res.status(400).json({ error: message });
 }
 
-// 1. Check Available Route (filter by vehicleType, stopName, or scheduleTime HH:MM / DATETIME)
-export async function validateRoute(req, res, next) {
-  const { vehicleType, stopName, scheduleTime } = req.query;
+function isBlank(v) {
+  return v === undefined || v === null || String(v).trim() === '';
+}
 
-  if (
-    scheduleTime &&
-    Number.isNaN(Date.parse(scheduleTime)) &&
-    !/^\d{2}:\d{2}(:\d{2})?$/.test(scheduleTime)
-  ) {
-    return badRequest(
-      res,
-      'Invalid scheduleTime format. Use ISO datetime or HH:MM.',
-    );
+function text(v) {
+  return isBlank(v) ? null : String(v).trim();
+}
+
+// positive integer or null; NaN if it was given but isn't one
+function id(v) {
+  if (isBlank(v)) return null;
+  const n = Number(v);
+  return Number.isInteger(n) && n > 0 ? n : NaN;
+}
+
+// 'YYYY-MM-DD HH:MM[:SS]' or 'YYYY-MM-DD' -> MySQL DATETIME string, or null; false if bad
+function datetime(v) {
+  if (isBlank(v)) return null;
+  const s = String(v).trim();
+  if (DATE_RE.test(s)) return `${s} 00:00:00`;
+  if (!DATETIME_RE.test(s)) return false;
+  const t = s.replace('T', ' ');
+  return t.length === 16 ? `${t}:00` : t;
+}
+
+// S1. Check Available Routes  GET /routes?stopName=&mode=&from=&to=
+export function validateRoute(req, res, next) {
+  const { stopName, mode, from, to } = req.query;
+  const fromTime = datetime(from);
+  const toTime = datetime(to);
+
+  if (fromTime === false || toTime === false) {
+    return badRequest(res, 'from/to must be YYYY-MM-DD or YYYY-MM-DD HH:MM.');
+  }
+  const m = text(mode);
+  const modeName = m && MODES.find((x) => x.toLowerCase() === m.toLowerCase());
+  if (m && !modeName) {
+    return badRequest(res, `mode must be one of ${MODES.join(', ')}.`);
   }
 
   req.scenarioData = {
-    vehicleType: vehicleType ? String(vehicleType).trim() : null,
-    stopName: stopName ? String(stopName).trim() : null,
-    scheduleTime: scheduleTime ? String(scheduleTime).trim() : null,
+    stopName: text(stopName),
+    mode: modeName || null,
+    fromTime,
+    toTime,
   };
   return next();
 }
 
-// 2. Buy Spare Parts (mechanic purchases part by name + quantity, checks stock & last order)
-export async function validatePartPurchase(req, res, next) {
-  const { partName, quantity, taskId, supplierId, markReceived } = req.body;
+// S2a. Look up a part  GET /parts?search=&asOf=
+export function validatePartSearch(req, res, next) {
+  const asOf = datetime(req.query.asOf);
+  if (asOf === false) return badRequest(res, 'asOf must be YYYY-MM-DD.');
+  req.scenarioData = {
+    search: text(req.query.search),
+    asOf: asOf ? asOf.slice(0, 10) : null,
+  };
+  return next();
+}
+
+// S2b. Buy spare parts  POST /parts/purchase { idParts | partName, quantity }
+export function validatePartPurchase(req, res, next) {
+  const { idParts, partName, quantity } = req.body ?? {};
+  const partId = id(idParts);
   const qty = Number(quantity);
 
-  if (!partName || typeof partName !== 'string' || !partName.trim()) {
-    return res.status(400).json({ error: 'partName is required.' });
+  if (Number.isNaN(partId)) return badRequest(res, 'idParts must be a positive integer.');
+  if (partId === null && !text(partName)) {
+    return badRequest(res, 'Provide idParts or partName.');
   }
   if (!Number.isInteger(qty) || qty <= 0) {
-    return res
-      .status(400)
-      .json({ error: 'quantity must be a positive integer.' });
+    return badRequest(res, 'quantity must be a positive integer.');
   }
 
-  try {
-    const [rows] = await pool.query(
-      'SELECT * FROM Part WHERE LOWER(name) = LOWER(?) LIMIT 1',
-      [partName.trim()],
-    );
-
-    if (rows.length === 0) {
-      return res
-        .status(404)
-        .json({ error: `Part '${partName.trim()}' not found.` });
-    }
-
-    req.scenarioData = {
-      part: rows[0],
-      quantity: qty,
-      taskId: taskId ? Number(taskId) : null,
-      supplierId: supplierId ? Number(supplierId) : rows[0].supplier_id,
-      markReceived: markReceived !== undefined ? Boolean(markReceived) : true,
-    };
-    return next();
-  } catch (err) {
-    return next(err);
-  }
+  req.scenarioData = { idParts: partId, partName: text(partName), quantity: qty };
+  return next();
 }
 
-// 3. Find a Stop (by stopName or by idRoutes)
-export async function validateStopSearch(req, res, next) {
-  const { stopName, idRoutes } = req.query;
+// S3. Find a Stop  GET /stops?stopName=  or  GET /stops?routeNumber= | idRoutes=
+export function validateStopSearch(req, res, next) {
+  const { stopName, routeNumber, idRoutes } = req.query;
+  const routeId = id(idRoutes);
 
-  if (!stopName && !idRoutes) {
-    return badRequest(
-      res,
-      'Provide either name or route_id to search for stops.',
-    );
-  }
-
-  if (
-    idRoutes !== undefined &&
-    idRoutes !== '' &&
-    (!Number.isInteger(Number(idRoutes)) || Number(idRoutes) <= 0)
-  ) {
-    return badRequest(res, 'route_id must be a positive integer.');
+  if (Number.isNaN(routeId)) return badRequest(res, 'idRoutes must be a positive integer.');
+  if (!text(stopName) && !text(routeNumber) && routeId === null) {
+    return badRequest(res, 'Provide stopName, or routeNumber / idRoutes.');
   }
 
   req.scenarioData = {
-    stopName: stopName ? String(stopName).trim() : null,
-    idRoutes: idRoutes ? Number(idRoutes) : null,
+    stopName: text(stopName),
+    routeNumber: text(routeNumber),
+    idRoutes: routeId,
   };
   return next();
 }
 
-// 4. Purchase a Ticket (by idRoutes OR startStop + endStop connected on a single route)
-export async function validateTicketPurchase(req, res, next) {
-  const { idPassenger, idRoutes, startStopId, endStopId } = req.body;
-  const passengerId = Number(idPassenger);
+// S4. Purchase a Ticket
+// POST /tickets/purchase { idPassenger, idTripScheduler, startStopId, endStopId, purchaseTime? }
+export function validateTicketPurchase(req, res, next) {
+  const body = req.body ?? {};
+  const fields = ['idPassenger', 'idTripScheduler', 'startStopId', 'endStopId'];
+  const data = {};
 
-  if (!Number.isInteger(passengerId) || passengerId <= 0) {
-    return badRequest(res, 'Valid rider_id is required.');
-  }
-
-  const hasRoute =
-    idRoutes !== undefined && idRoutes !== null && idRoutes !== '';
-  const hasStops =
-    startStopId !== undefined &&
-    startStopId !== null &&
-    startStopId !== '' &&
-    endStopId !== undefined &&
-    endStopId !== null &&
-    endStopId !== '';
-
-  if (!hasRoute && !hasStops) {
-    return badRequest(
-      res,
-      'Provide either route_id or both start_stop_id and end_stop_id.',
-    );
-  }
-
-  if (hasStops && Number(startStopId) === Number(endStopId)) {
-    return badRequest(
-      res,
-      'startStopId and endStopId must be different stops.',
-    );
-  }
-
-  try {
-    const [pax] = await pool.query(
-      'SELECT rider_id FROM Rider WHERE rider_id = ? LIMIT 1',
-      [passengerId],
-    );
-    if (pax.length === 0) {
-      return res
-        .status(404)
-        .json({ error: `Passenger ${passengerId} not found.` });
+  for (const f of fields) {
+    data[f] = id(body[f]);
+    if (data[f] === null || Number.isNaN(data[f])) {
+      return badRequest(res, `${f} is required and must be a positive integer.`);
     }
-
-    req.scenarioData = {
-      idPassenger: passengerId,
-      idRoutes: hasRoute ? Number(idRoutes) : null,
-      startStopId: hasStops ? Number(startStopId) : null,
-      endStopId: hasStops ? Number(endStopId) : null,
-    };
-    return next();
-  } catch (err) {
-    return next(err);
   }
+  if (data.startStopId === data.endStopId) {
+    return badRequest(res, 'startStopId and endStopId must be different stops.');
+  }
+  const purchaseTime = datetime(body.purchaseTime);
+  if (purchaseTime === false) {
+    return badRequest(res, 'purchaseTime must be YYYY-MM-DD HH:MM.');
+  }
+
+  req.scenarioData = { ...data, purchaseTime };
+  return next();
 }
 
-// 5. Find Available Mechanics (by specialty and/or availability status)
-export async function validateMechanicSearch(req, res, next) {
-  const { specialty, status } = req.query;
+// S5a. Find Available Mechanics  GET /mechanics?taskId=  or  ?specialty=&available=
+export function validateMechanicSearch(req, res, next) {
+  const { taskId, specialty, available } = req.query;
+  const task = id(taskId);
+
+  if (Number.isNaN(task)) return badRequest(res, 'taskId must be a positive integer.');
+  let avail = null;
+  if (!isBlank(available)) {
+    const a = String(available).toLowerCase();
+    if (['1', 'true', 'yes'].includes(a)) avail = 1;
+    else if (['0', 'false', 'no'].includes(a)) avail = 0;
+    else return badRequest(res, 'available must be true or false.');
+  }
+
+  req.scenarioData = { taskId: task, specialty: text(specialty), available: avail };
+  return next();
+}
+
+// S5b. Assign a mechanic  POST /mechanics/assign { taskId, idMaintenanceCrew?, assignedTime? }
+export function validateMechanicAssign(req, res, next) {
+  const body = req.body ?? {};
+  const task = id(body.taskId);
+  const crew = id(body.idMaintenanceCrew);
+  const assignedTime = datetime(body.assignedTime);
+
+  if (task === null || Number.isNaN(task)) {
+    return badRequest(res, 'taskId is required and must be a positive integer.');
+  }
+  if (Number.isNaN(crew)) return badRequest(res, 'idMaintenanceCrew must be a positive integer.');
+  if (assignedTime === false) return badRequest(res, 'assignedTime must be YYYY-MM-DD HH:MM.');
+
+  req.scenarioData = { taskId: task, idMaintenanceCrew: crew, assignedTime };
+  return next();
+}
+
+// S6a. Purchase a Transit Card
+// POST /card/purchase { idPassenger } or { firstName, lastName, phoneNumber? }, plus discount? purchaseTime?
+export function validateCardPurchase(req, res, next) {
+  const body = req.body ?? {};
+  const passenger = id(body.idPassenger);
+  const discount = isBlank(body.discount) ? 0 : Number(body.discount);
+  const purchaseTime = datetime(body.purchaseTime);
+
+  if (Number.isNaN(passenger)) return badRequest(res, 'idPassenger must be a positive integer.');
+  if (passenger === null && (!text(body.firstName) || !text(body.lastName))) {
+    return badRequest(res, 'Provide idPassenger, or firstName and lastName for a new passenger.');
+  }
+  if (Number.isNaN(discount) || discount < 0 || discount > 1) {
+    return badRequest(res, 'discount must be between 0 and 1 (0.10 = 10% off).');
+  }
+  if (purchaseTime === false) return badRequest(res, 'purchaseTime must be YYYY-MM-DD HH:MM.');
 
   req.scenarioData = {
-    specialty: specialty ? String(specialty).trim() : null,
-    status: status ? String(status).trim() : null,
+    idPassenger: passenger,
+    firstName: text(body.firstName),
+    lastName: text(body.lastName),
+    phoneNumber: text(body.phoneNumber),
+    discount: Number(discount.toFixed(2)),
+    purchaseTime,
   };
   return next();
 }
 
-// 6. Purchase a Card (one card per passenger, balance, expirationDate)
-export async function validateCardPurchase(req, res, next) {
-  const { riderId, fareTypeId, initialBalance, cardNumber } = req.body;
-  const parsedRiderId =
-    riderId !== undefined && riderId !== null && riderId !== ''
-      ? Number(riderId)
-      : null;
-  const parsedFareTypeId = Number(fareTypeId ?? 1);
-  const balance = Number(initialBalance ?? 0);
-
-  if (
-    parsedRiderId !== null &&
-    (!Number.isInteger(parsedRiderId) || parsedRiderId <= 0)
-  ) {
-    return res
-      .status(400)
-      .json({ error: 'rider_id must be a positive integer or omitted.' });
-  }
-  if (!Number.isInteger(parsedFareTypeId) || parsedFareTypeId <= 0) {
-    return res.status(400).json({ error: 'Valid fareTypeId is required.' });
-  }
-  if (Number.isNaN(balance) || balance < 0) {
-    return res
-      .status(400)
-      .json({ error: 'initialBalance must be 0 or greater.' });
-  }
-
-  try {
-    if (parsedRiderId !== null) {
-      const [riderRows] = await pool.query(
-        'SELECT rider_id FROM Rider WHERE rider_id = ? LIMIT 1',
-        [parsedRiderId],
-      );
-      if (riderRows.length === 0) {
-        return res
-          .status(404)
-          .json({ error: `Rider ${parsedRiderId} not found.` });
-      }
-
-      const [existingCards] = await pool.query(
-        'SELECT card_id, card_number, status, balance FROM TransitCard WHERE rider_id = ? LIMIT 1',
-        [parsedRiderId],
-      );
-      if (existingCards.length > 0) {
-        return res.status(409).json({
-          error: `Rider ${parsedRiderId} already has a transit card.`,
-          existingCard: existingCards[0],
-        });
-      }
+// S6b. Ride with a card (tap in + tap out)
+// POST /card/ride { cardNumber, idTripScheduler, startStopId, endStopId, tapInTime?, tapOutTime? }
+export function validateCardRide(req, res, next) {
+  const body = req.body ?? {};
+  const data = {};
+  for (const f of ['cardNumber', 'idTripScheduler', 'startStopId', 'endStopId']) {
+    data[f] = id(body[f]);
+    if (data[f] === null || Number.isNaN(data[f])) {
+      return badRequest(res, `${f} is required and must be a positive integer.`);
     }
-
-    const [fareRows] = await pool.query(
-      'SELECT fare_type_id FROM FareType WHERE fare_type_id = ? LIMIT 1',
-      [parsedFareTypeId],
-    );
-    if (fareRows.length === 0) {
-      return res
-        .status(404)
-        .json({ error: `FareType ${parsedFareTypeId} not found.` });
-    }
-
-    const generatedCardNumber =
-      cardNumber && String(cardNumber).trim()
-        ? String(cardNumber).trim().padEnd(16, '0').slice(0, 16)
-        : String(
-            Math.floor(1000000000000000 + Math.random() * 9000000000000000),
-          );
-
-    req.scenarioData = {
-      riderId: parsedRiderId,
-      fareTypeId: parsedFareTypeId,
-      initialBalance: Number(balance.toFixed(2)),
-      cardNumber: generatedCardNumber,
-    };
-    return next();
-  } catch (err) {
-    return next(err);
   }
+  const tapInTime = datetime(body.tapInTime);
+  const tapOutTime = datetime(body.tapOutTime);
+  if (tapInTime === false || tapOutTime === false) {
+    return badRequest(res, 'tapInTime/tapOutTime must be YYYY-MM-DD HH:MM.');
+  }
+
+  req.scenarioData = { ...data, tapInTime, tapOutTime };
+  return next();
 }
 
-// 7. Check Transit Type (search by transit type name: bus, ferry/boat, rail)
-export async function validateTransitType(req, res, next) {
-  const { name } = req.query;
-  req.scenarioData = {
-    name: name ? String(name).trim() : null,
-  };
+// S7. Check Transit Type  GET /transit/type?name=&now=
+export function validateTransitType(req, res, next) {
+  const now = datetime(req.query.now);
+  if (now === false) return badRequest(res, 'now must be YYYY-MM-DD HH:MM.');
+  req.scenarioData = { name: text(req.query.name), now };
   return next();
+}
+
+// shared by the analytical routes: ?asOf=2026-11-25 style date params
+export function dateParam(value, fallback) {
+  if (isBlank(value)) return fallback;
+  const s = String(value).trim();
+  return DATE_RE.test(s) ? s : false;
 }
