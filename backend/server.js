@@ -47,6 +47,15 @@ app.use((err, req, res, next) => {
   });
 });
 
-app.listen(PORT, () => {
+app.listen(PORT, (err) => {
+  // Express 5 passes startup errors here instead of throwing them
+  if (err) {
+    console.error(
+      err.code === 'EADDRINUSE'
+        ? `Port ${PORT} is already in use. Another backend is probably running: close it, or change PORT in .env.`
+        : err,
+    );
+    process.exit(1);
+  }
   console.log(`Express server listening on port ${PORT}`);
 });
